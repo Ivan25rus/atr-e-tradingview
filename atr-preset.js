@@ -19,7 +19,7 @@
             const study = chart.getStudyById(item.id)
             const meta = study._study.metaInfo().inputs.filter(x => /^in_\d+$/.test(x.id))
             const label = symbol + ' ' + tf + 'м'
-            if (meta.length !== 119 || meta[118].name !== 'Горизонтали · авто' ||
+            if (![119, 120].includes(meta.length) || meta[118].name !== 'Горизонтали · авто' ||
                 meta[74].name !== 'TF' || meta[111].name !== 'Пройдено') {
                 results.push([i, label + ' — другая версия, пропущено'])
                 continue
