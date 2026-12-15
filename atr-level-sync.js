@@ -7,80 +7,181 @@
     ])
     const key = '__atrManualLevels'
     window[key]?.stop()
-    const subscriptions = []
-    const charts = new Set()
-    const attempted = new WeakMap()
-    let timer
-    function schedule() {
-        clearTimeout(timer)
-        timer = setTimeout(sync, 450)
+    const handlers = []
+    const panes = new Map()
+    const pending = new Set()
+    const attempted = new WeakSet()
+    const stats = { scans: 0, writes: 0, errors: 0 }
+    let stopped = false, dragging = false, queued = false, rebind = false
+
+    function listen(event, callback, cleanup) {
+        if (!event?.subscribe || !event.unsubscribe) return
+        const owner = {}
+        event.subscribe(owner, callback)
+        cleanup.push(() => event.unsubscribe(owner, callback))
+    }
+    function dispose(list) {
+        for (const off of list.splice(0)) {
+            try { off() } catch { /* pane was closed */ }
+        }
+    }
+    // Never update a Pine input during a drag. A change restarts that study.
+    function schedule(pane) {
+        if (stopped) return
+        if (pane) pending.add(pane)
+        if (dragging || queued) return
+        queued = true
+        queueMicrotask(() => {
+            queued = false
+            if (stopped || dragging) return
+            if (rebind) {
+                rebind = false
+                sync()
+                return
+            }
+            const batch = [...pending]
+            pending.clear()
+            for (const p of batch) if (panes.get(p.chart) === p) scan(p, [])
+        })
+    }
+    function bind(chart, i) {
+        const p = {chart, i, off: [], shapes: new Map(), change: null, retries: 0}
+        p.change = () => schedule(p)
+        p.off.push(() => clearTimeout(p.timer))
+        const model = chart._chartWidget?.model()?.model?.()
+        listen(model?.dataSourceCollectionChanged?.(), p.change, p.off)
+        const switching = () => {
+            p.retries = 0
+            p.settleUntil = performance.now() + 180
+            p.change()
+        }
+        listen(chart.onSymbolChanged(), switching, p.off)
+        listen(chart.onIntervalChanged(), switching, p.off)
+        // Data readiness matters only when a symbol or its drawings are loading.
+        listen(chart.onDataLoaded(), () => { if (p.waiting) p.change() }, p.off)
+        panes.set(chart, p)
+        return p
+    }
+    function clearShapes(p) {
+        for (const off of p.shapes.values()) dispose(off)
+        p.shapes.clear()
+    }
+    function scan(p, results) {
+        const {chart, i} = p
+        try {
+            const symbol = chart.symbol()
+            const widget = chart._chartWidget
+            const studies = chart.getAllStudies().filter(x => supported.has(x.name))
+            if (!studies.length) { clearShapes(p); return }
+            // TradingView may temporarily remove all drawings while loading a symbol.
+            // Do not feed this intermediate empty set back to Pine.
+            const settle = (p.settleUntil || 0) - performance.now()
+            if (!symbol || settle > 0 || widget?.isReady?.() === false ||
+                widget?.model()?.mainSeries()?.isLoading?.() ||
+                widget?.lineToolsSynchronizer?.()?.hasPendingLoadRequests?.()) {
+                p.waiting = true
+                if (!p.timer && p.retries < 6) {
+                    p.timer = setTimeout(() => {
+                        p.timer = undefined
+                        p.change()
+                    }, Math.max(settle, Math.min(1200, 100 * 2 ** p.retries++)))
+                }
+                return
+            }
+            clearTimeout(p.timer)
+            p.timer = undefined
+            p.retries = 0
+            p.waiting = false
+            stats.scans++
+            const prices = new Set(), live = new Set()
+            let top = -Infinity
+            for (const item of chart.getAllShapes()) {
+                if (!['horizontal_line', 'horizontal_ray'].includes(item.name)) continue
+                const shape = chart.getShapeById(item.id)
+                const src = shape._source
+                live.add(src)
+                if (!p.shapes.has(src)) {
+                    const off = []
+                    p.shapes.set(src, off)
+                    listen(src.normalizedPointsChanged?.(), p.change, off)
+                    listen(src.properties?.().childs().visible, p.change, off)
+                }
+                if (shape.isHidden()) continue
+                const price = shape.getPoints()[0]?.price
+                if (!Number.isFinite(price)) continue
+                prices.add(+price.toPrecision(14))
+                top = Math.max(top, src.zorder())
+            }
+            for (const [src, off] of p.shapes) {
+                if (!live.has(src)) { dispose(off); p.shapes.delete(src) }
+            }
+            const value = prices.size ? symbol + '|' + [...prices].sort((a,b) => a-b).join(',') : ''
+            for (const item of studies) {
+                const labels = supported.get(item.name)
+                const study = chart.getStudyById(item.id)
+                const meta = study._study.metaInfo()
+                const feed = meta.inputs.find(x => x.name === labels[0])
+                const toggle = meta.inputs.find(x => x.name === labels[1])
+                if (!feed || !toggle) continue
+                const inputs = study.getInputValues()
+                const current = inputs.find(x => x.id === feed.id)
+                if (!current || typeof current.value !== 'string' || symbol !== chart.symbol()) continue
+                if (current.value !== value) {
+                    study.setInputValues([{id: feed.id, value}])
+                    stats.writes++
+                }
+                // Do not reorder the entire pane again on every edit.
+                if (inputs.find(x => x.id === toggle.id)?.value && study._study.zorder() < top && !attempted.has(study._study)) {
+                    attempted.add(study._study)
+                    study.bringToFront()
+                }
+                results.push([i, symbol, prices.size])
+            }
+        } catch (error) {
+            stats.errors++
+            results.push([i, String(error)])
+        }
     }
     function sync() {
-        const results = []
+        const results = [], live = new Set()
+        if (stopped) return results
+        pending.clear()
         for (let i = 0; i < api.chartsCount(); i++) {
-            try {
-                const chart = api.chart(i)
-                if (!charts.has(chart)) {
-                    charts.add(chart)
-                    for (const event of [chart.onSymbolChanged(), chart.onIntervalChanged(), chart.onDataLoaded()]) {
-                        event.subscribe(null, schedule)
-                        subscriptions.push(() => event.unsubscribe(null, schedule))
-                    }
-                }
-                const symbol = chart.symbol()
-                if (!symbol) continue
-                const prices = new Set()
-                let top = -Infinity
-                for (const item of chart.getAllShapes()) {
-                    if (!['horizontal_line', 'horizontal_ray'].includes(item.name)) continue
-                    const shape = chart.getShapeById(item.id)
-                    if (shape.isHidden()) continue
-                    const price = shape.getPoints()[0]?.price
-                    if (Number.isFinite(price)) {
-                        prices.add(+price.toPrecision(14))
-                        top = Math.max(top, shape._source.zorder())
-                    }
-                }
-                const value = prices.size ? symbol + '|' + [...prices].sort((a,b) => a-b).join(',') : ''
-                for (const item of chart.getAllStudies()) {
-                    const labels = supported.get(item.name)
-                    if (!labels) continue
-                    const study = chart.getStudyById(item.id)
-                    const meta = study._study.metaInfo()
-                    const feed = meta.inputs.find(x => x.name === labels[0])
-                    const toggle = meta.inputs.find(x => x.name === labels[1])
-                    if (!feed || !toggle) continue
-                    const inputs = study.getInputValues()
-                    const current = inputs.find(x => x.id === feed.id)
-                    if (!current || typeof current.value !== 'string' || symbol !== chart.symbol()) continue
-                    if (current.value !== value)
-                        study.setInputValues([{id: feed.id, value}])
-                    const orderKey = value + '/' + top
-                    if (inputs.find(x => x.id === toggle.id)?.value && study._study.zorder() < top && attempted.get(study._study) !== orderKey) {
-                        attempted.set(study._study, orderKey)
-                        study.bringToFront()
-                    }
-                    results.push([i, symbol, prices.size])
-                }
-            } catch (error) {
-                results.push([i, String(error)])
-            }
+            const chart = api.chart(i)
+            live.add(chart)
+            const p = panes.get(chart) || bind(chart, i)
+            p.i = i
+            scan(p, results)
+        }
+        for (const [chart, p] of panes) {
+            if (!live.has(chart)) { dispose(p.off); clearShapes(p); panes.delete(chart) }
         }
         return results
     }
-    for (const event of ['drawing_event', 'drawing', 'layout_changed', 'chart_loaded', 'study_event']) {
-        try {
-            api.subscribe(event, schedule)
-            subscriptions.push(() => api.unsubscribe(event, schedule))
-        } catch { /* Optional events differ between Desktop releases. */ }
+    function startDrag() { dragging = true }
+    function finishDrag() {
+        dragging = false
+        if (pending.size || rebind) schedule()
     }
-    window[key] = {sync, stop() {
-        clearTimeout(timer)
-        for (const unsubscribe of subscriptions) {
-            try { unsubscribe() } catch { /* disposed chart */ }
-        }
+    for (const type of ['pointerdown', 'pointerup', 'pointercancel', 'blur']) {
+        const fn = type === 'pointerdown' ? startDrag : finishDrag
+        window.addEventListener(type, fn, true)
+        handlers.push(() => window.removeEventListener(type, fn, true))
+    }
+    function layout() { rebind = true; schedule() }
+    for (const event of ['layout_changed', 'chart_loaded']) {
+        try {
+            api.subscribe(event, layout)
+            handlers.push(() => api.unsubscribe(event, layout))
+        } catch { /* optional Desktop events */ }
+    }
+    window[key] = {sync, stats, stop() {
+        stopped = true
+        dispose(handlers)
+        for (const p of panes.values()) { dispose(p.off); clearShapes(p) }
+        panes.clear()
+        pending.clear()
         delete window[key]
     }}
-    schedule()
     return sync()
 })()
