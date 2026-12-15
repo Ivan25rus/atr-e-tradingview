@@ -190,12 +190,18 @@ statusLuft = input(false, title="Люфт", inline = "stb", group = "Строк�
 // Keep new inputs after the original 113 so saved pane settings retain their IDs.
 bool nearEnabled = input.bool(true, "У моих уровней", inline = "near", group = touchGroup)
 int nearLimit = input.int(2, "Макс.", minval = 1, maxval = 2, inline = "near", group = touchGroup)
-color nearColor = input.color(#00D6E6, "", inline = "near", group = touchGroup, tooltip = "До двух ближайших пар High или Low суммарно по всем уровням. Линия по уровню соединяет первые две подходящие свечи в окне. Следующие касания её не продлевают.")
+color nearColor = input.color(#00D6E6, "", inline = "near", group = touchGroup, tooltip = "До двух пар по закрытым свечам на каждом графике. Поиск по торговому дню или последним N свечам не зависит от прокрутки. На 1м и 5м учитываются только закрытые свечи своего графика без пробоя между касаниями. Следующие касания её не продлевают.")
 float nearDistance = input.float(1.0, "Радиус от уровня, ± пунктов", minval = 0, step = 0.1, group = touchGroup, tooltip = "Расстояние от каждого High или Low до горизонтали в обе стороны. При уровне 7000 и радиусе 0.5 рассматриваются цены от 6999.50 до 7000.50. Разница между касаниями проверяется отдельно.")
 int nearWidth = input.int(1, "Толщина лимиток у уровня", minval = 1, maxval = 8, group = touchGroup, tooltip = "От 1 до 8. При 1 толщина такая же, как у обычных лимиток.")
 string levelFeed = input.string("", "Горизонтали · авто", group = touchGroup, display = display.none, tooltip = "Цены из TradingView Desktop. Формат БИРЖА:ТИКЕР|цена,цена. При смене тикера чужие цены игнорируются.")
 
 float pairPercent = input.float(0.15, "Разброс пары, % дневного ATR(5)", minval = 0, step = 0.01, group = touchGroup, tooltip = "Максимальная разница между двумя Low или двумя High у одной горизонтали. При дневном ATR 100 и значении 0.15 допустимо до 0.15 пункта. 0 — только равные цены.")
+
+bool nearGlow = input.bool(false, "Подсветка отрезка", group = touchGroup, tooltip = "Полупрозрачная полоса в цвет линии только между двумя касаниями. Отключите для обычной тонкой линии.")
+
+float nearGap = input.float(0.5, "Отступ, % диапазона 50 свечей", minval = 0.5, maxval = 10, step = 0.5, group = touchGroup, tooltip = "Только для отображения. Отрезок High выше уровня и обоих максимумов, Low ниже уровня и обоих минимумов. Диапазон фиксируется на втором касании по 50 свечам, включая вторую. Минимальное расстояние — один тик.")
+
+bool recentPairs = input.bool(true, "Сначала свежие пары", group = touchGroup, tooltip = "Включено — приоритет у самых поздних вторых касаний. Выключено — у пар, ближайших по цене к уровням. Прокрутка не меняет выбор.")
 
 // Each projection owns one line. Update in place to keep the drawing budget stable.
 fHLineC(float level, color ink, bool enabled) =>
@@ -443,6 +449,7 @@ bool micro = signalReady(previewSeconds) and showMicro and dailyAtr > 0 and high
 plot(dailyAtr, "Дневной ATR(5)", display = display.data_window)
 
 // Work in whole ticks so the exact-price case and inclusive boundaries agree.
+bool strictPair = timeframe.period == "1" or timeframe.period == "5"
 int highTicks = math.round(high / syminfo.mintick)
 int lowTicks = math.round(low / syminfo.mintick)
 float tolerance = toleranceMode == atrMode ? dailyAtr * bandValue / 100 : bandValue
@@ -489,6 +496,9 @@ type TouchBar
     int lower
     int tolerance
     int pairBand
+    int closePrice
+    bool confirmed
+    int gapTicks
 
 type TouchLine
     int start
@@ -498,6 +508,7 @@ type TouchLine
     int thickness
     int distance = na
     int total = na
+    int shiftTicks = 0
 
 // Negating lows lets both sides use the same test for a broken level.
 method extreme(TouchBar b, bool upper) =>
@@ -533,9 +544,12 @@ method lowerBound(TouchIndex index, int floorPrice) =>
             hi := mid
     lo
 
-// Rank by the farther endpoint, then the combined distance, then recency.
+// Break ties by distance and then recency, independent of the visible bars.
 betterPair(TouchLine a, TouchLine b) =>
-    a.distance < b.distance or (a.distance == b.distance and (a.total < b.total or (a.total == b.total and (a.finish > b.finish or (a.finish == b.finish and a.start > b.start)))))
+    if recentPairs and a.finish != b.finish
+        a.finish > b.finish
+    else
+        a.distance < b.distance or (a.distance == b.distance and (a.total < b.total or (a.total == b.total and (a.finish > b.finish or (a.finish == b.finish and a.start > b.start)))))
 
 collectPairs(array<TouchBar> bars, bool upper, TouchIndex index, array<TouchLine> highlighted) =>
     for refPrice in manualTicks
@@ -547,23 +561,30 @@ collectPairs(array<TouchBar> bars, bool upper, TouchIndex index, array<TouchLine
             int px = index.prices.get(j)
             if px > center + radiusTicks
                 break
-            if closestLevel(upper ? px : -px) == refPrice
+            if bars.get(j).confirmed and closestLevel(upper ? px : -px) == refPrice
                 hits.push(j)
             slot += 1
         if hits.size() >= 2
             hits.sort()
-            // The first complete pair owns this side of the level.
-            // Skip dissimilar intervening prices. Only same-side hits are indexed.
-            TouchLine best = na
+            // Each completed pair starts a fresh search on the same side.
             int firstEligible = 0
+            int crossed = -1
+            int nextCheck = hits.first()
             for hit = 1 to hits.size() - 1
                 int j = hits.get(hit)
                 TouchBar last = bars.get(j)
+                // A close beyond the horizontal invalidates this touch and all earlier ones.
+                if strictPair
+                    for n = nextCheck to j
+                        int closing = bars.get(n).closePrice
+                        if (upper ? closing : -closing) > center
+                            crossed := n
+                    nextCheck := j + 1
                 int pairTicks = last.pairBand
                 if na(pairTicks)
                     continue
-                int boundary = -1
-                if splitOnBreak
+                int boundary = crossed
+                if splitOnBreak and not strictPair
                     boundary := index.higher.get(j)
                     while boundary >= 0
                         if index.prices.get(boundary) > center + radiusTicks
@@ -581,23 +602,41 @@ collectPairs(array<TouchBar> bars, bool upper, TouchIndex index, array<TouchLine
                     int k = hits.get(previous)
                     int firstPrice = index.prices.get(k)
                     if math.abs(firstPrice - lastPrice) <= pairTicks
+                        // Negated lows make this test symmetric. Never bridge a wick beyond both endpoints.
+                        if strictPair and j > k + 1
+                            int edge = math.max(firstPrice, lastPrice)
+                            bool pierced = false
+                            for n = j - 1 to k + 1
+                                if index.prices.get(n) > edge
+                                    pierced := true
+                                    break
+                            if pierced
+                                continue
                         int d1 = math.abs(firstPrice - center)
                         int d2 = math.abs(lastPrice - center)
-                        best := TouchLine.new(bars.get(k).stamp, last.stamp, refPrice * syminfo.mintick, nearColor, nearWidth, math.max(d1, d2), d1 + d2)
+                        int gapTicks = last.gapTicks
+                        int shift = (upper ? 1 : -1) * (gapTicks + math.max(0, firstPrice - center, lastPrice - center))
+                        highlighted.push(TouchLine.new(bars.get(k).stamp, last.stamp, refPrice * syminfo.mintick, nearColor, nearWidth, math.max(d1, d2), d1 + d2, shift))
+                        firstEligible := hit + 1
                         break
-                if not na(best)
-                    break
-            if not na(best)
-                int pos = 0
-                while pos < highlighted.size()
-                    if betterPair(best, highlighted.get(pos))
-                        break
-                    pos += 1
-                if pos < extraSlots
-                    highlighted.insert(pos, best)
-                    if highlighted.size() > extraSlots
-                        highlighted.pop()
     highlighted.size()
+
+selectPairs(array<TouchLine> candidates, array<TouchLine> selected) =>
+    for rank = 1 to extraSlots
+        TouchLine best = na
+        for candidate in candidates
+            if selected.size() > 0
+                TouchLine chosen = selected.first()
+                if candidate.price == chosen.price and candidate.start <= chosen.finish and candidate.finish >= chosen.start
+                    continue
+            if na(best)
+                best := candidate
+            else if betterPair(candidate, best)
+                best := candidate
+        if na(best)
+            break
+        selected.push(best)
+    selected.size()
 
 collectGroup(array<TouchBar> bars, int finish, bool upper, TouchIndex index, array<TouchLine> levels) =>
     TouchBar last = bars.get(finish)
@@ -632,6 +671,10 @@ collectGroup(array<TouchBar> bars, int finish, bool upper, TouchIndex index, arr
                 levels.push(TouchLine.new(start, last.stamp, price, upper ? highColor : lowColor, 1))
     levels.size() >= lineLimit
 
+// Capture the range at each touch. Neither scrolling nor later candles move its line.
+float gapRange = ta.highest(high, 50) - ta.lowest(low, 50)
+int displayGap = math.max(1, math.round(gapRange * nearGap / (100 * syminfo.mintick)))
+
 var array<TouchBar> bars = array.new<TouchBar>()
 if showLevels
     if byDay and time_tradingday != time_tradingday[1]
@@ -639,11 +682,12 @@ if showLevels
     if not byDay and bars.size() >= window
         bars.shift()
     if showTouches and (byDay or bar_index > last_bar_index - window)
-        bars.push(TouchBar.new(bar_index, time, highTicks, lowTicks, toleranceTicks, pairBandTicks))
+        bars.push(TouchBar.new(bar_index, time, highTicks, lowTicks, toleranceTicks, pairBandTicks, math.round(close / syminfo.mintick), barstate.isconfirmed, displayGap))
 
 // Rebuild only when the eligible bars change. On live ticks Pine rolls back
 // drawing objects, while the intrabar group cache retains the latest result.
 varip array<TouchLine> levels = array.new<TouchLine>()
+varip bool cachedConfirmed = false
 varip int cachedFirst = -1
 varip int cachedLast = -1
 varip int cachedHigh = -1
@@ -659,23 +703,32 @@ if barstate.islastconfirmedhistory or barstate.islast
         TouchBar last = bars.last()
         int first = bars.first().number
         int band = nz(last.tolerance, -1)
-        if cachedFirst != first or cachedLast != last.number or cachedHigh != last.upper or cachedLow != last.lower or cachedTolerance != band or cachedPairBand != nz(last.pairBand, -1)
+        if (extraSlots > 0 and cachedConfirmed != last.confirmed) or cachedFirst != first or cachedLast != last.number or cachedHigh != last.upper or cachedLow != last.lower or cachedTolerance != band or cachedPairBand != nz(last.pairBand, -1)
             levels.clear()
             TouchIndex highs = indexTouches(bars, true)
             TouchIndex lows = indexTouches(bars, false)
             array<TouchLine> highlighted = array.new<TouchLine>()
             if extraSlots > 0
-                collectPairs(bars, true, highs, highlighted)
-                collectPairs(bars, false, lows, highlighted)
+                array<TouchLine> candidates = array.new<TouchLine>()
+                collectPairs(bars, true, highs, candidates)
+                collectPairs(bars, false, lows, candidates)
+                selectPairs(candidates, highlighted)
             if bars.size() >= minTouches
                 for finish = bars.size() - 1 to minTouches - 1
                     if collectGroup(bars, finish, true, highs, levels)
                         break
                     if collectGroup(bars, finish, false, lows, levels)
                         break
-            while levels.size() + highlighted.size() > 500 - projectionSlots
+            while levels.size() + highlighted.size() * (nearGlow ? 2 : 1) > 500 - projectionSlots
                 levels.pop()
+            // Move only the selected graphics. Matching and overlap checks use the real level.
+            for pair in highlighted
+                pair.price := pair.price + pair.shiftTicks * syminfo.mintick
+            if nearGlow
+                for pair in highlighted
+                    levels.push(TouchLine.new(pair.start, pair.finish, pair.price, color.new(pair.ink, 72 + 0.28 * color.t(pair.ink)), pair.thickness + 6))
             levels.concat(highlighted)
+            cachedConfirmed := last.confirmed
             cachedFirst := first
             cachedLast := last.number
             cachedHigh := last.upper

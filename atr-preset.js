@@ -12,14 +12,15 @@
         const changes = tf === '1' ? {
             1: nas ? 0.1 : 1, 6: 0.05, 8: 2, 11: 10, 15: 2, 16: 2,
             26: 10, 27: 2, 31: 0.05, 74: '1', 78: 0.08, 108: false, 111: true,
-            ...(nas ? {12: day, 115: 'rgba(255, 235, 59, 1)'} : {})
+            ...(nas ? {12: day} : {})
         } : {23: day, 24: '% дневного ATR(5)', 25: 0.15, ...(nas ? {} : {21: 2})}
         for (const item of chart.getAllStudies()) {
             if (item.name !== 'ATR/E + Микробары + Лимитки') continue
             const study = chart.getStudyById(item.id)
             const meta = study._study.metaInfo().inputs.filter(x => /^in_\d+$/.test(x.id))
             const label = symbol + ' ' + tf + 'м'
-            if (![119, 120].includes(meta.length) || meta[118].name !== 'Горизонтали · авто' ||
+            if (![119, 120, 123].includes(meta.length) || meta[118].name !== 'Горизонтали · авто' ||
+                (meta.length === 123 && meta[122].name !== 'Сначала свежие пары') ||
                 meta[74].name !== 'TF' || meta[111].name !== 'Пройдено') {
                 results.push([i, label + ' — другая версия, пропущено'])
                 continue
